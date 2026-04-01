@@ -1,0 +1,457 @@
+import { useState, useEffect, useCallback, useRef } from "react";
+
+const REFRESH_INTERVAL = 30000;
+
+// ═══════════════════════════════════════════════════════════
+// McFly Signal Computation Engine
+// ═══════════════════════════════════════════════════════════
+
+function computeSignals(stocks, crypto) {
+  const spy = stocks?.SPY || {};
+  const btc = crypto?.bitcoin || {};
+  const eth = crypto?.ethereum || {};
+  const sol = crypto?.solana || {};
+  const xrp = crypto?.ripple || {};
+
+  // ── Regime Signals ──
+  const btcChg = btc.usd_24h_change || 0;
+  const ethChg = eth.usd_24h_change || 0;
+  const spyChg = spy.changePct || 0;
+
+  // Signal 1: BTC/SPY correlation proxy (same direction = correlated)
+  const btcSpyAlign = Math.sign(btcChg) === Math.sign(spyChg) ? 1 : -1;
+  const zBtcCorr = btcSpyAlign * Math.min(Math.abs(btcChg) / 5, 1);
+
+  // Signal 2: Yield momentum (from TNX)
+  const tnx = stocks?.TNX || {};
+  const yieldChg = tnx.change || 0;
+  const zYield = yieldChg < 0 ? 1 : yieldChg > 0 ? -1 : 0;
+
+  // Signal 3: Gold fear
+  const gld = stocks?.GLD || {};
+  const goldChg = gld.changePct || 0;
+  const zGold = goldChg > 1 ? -1 : goldChg < -1 ? 1 : 0;
+
+  // Signal 4: Credit spread (HYG vs TLT)
+  const hyg = stocks?.HYG || {};
+  const tlt = stocks?.TLT || {};
+  const hygChg = hyg.changePct || 0;
+  const tltChg = tlt.changePct || 0;
+  const creditChg = hygChg - tltChg;
+  const zCredit = creditChg > 0.3 ? 1 : creditChg < -0.3 ? -1 : 0;
+
+  // Signal 5: Mean reversion
+  const zMeanRev = spyChg < -1 ? 1 : spyChg > 1.5 ? -1 : 0;
+
+  // Signal 6: Volume surge proxy
+  const zSurge = 0; // needs intraday data
+
+  // Signal 7: ETH/BTC ratio
+  const ethBtcSpread = ethChg - btcChg;
+  const zEthBtc = ethBtcSpread > 3 ? -1 : ethBtcSpread < -3 ? 1 : 0;
+
+  // Signal 8: BTC dominance
+  const zBtcDom = -zEthBtc;
+
+  // Signal 9: BTC momentum (contrarian)
+  const zBtcMom = btcChg > 5 ? -1 : btcChg < -5 ? 1 : 0;
+
+  const totalW = 0.33 + 0.30 + 0.18 + 0.19 + 0.486 + 0.472 + 0.448 + 0.442 + 0.397;
+  const regimeScore = (
+    zBtcCorr * 0.33 + zYield * 0.30 + zGold * 0.18 + zCredit * 0.19 +
+    zMeanRev * 0.486 + zSurge * 0.472 + zEthBtc * 0.448 + zBtcDom * 0.442 + zBtcMom * 0.397
+  ) / totalW;
+
+  // ── Session Structure ──
+  const gapPct = spy.gapPct || 0;
+  const closePos = 0.5;
+  const closeVsVwap = 0;
+  const uvxyChg = stocks?.UVXY?.changePct || 0;
+  const orExpansion = 1;
+
+  // ── Strategies ──
+  const strategies = {};
+  if (gapPct < -0.2 && regimeScore > 0.15) {
+    strategies.A = { signal: "LONG", name: "Gap Fade Long", confidence: Math.min(Math.abs(regimeScore) * 60 + 35, 95) };
+  } else if (gapPct > 0.2 && regimeScore < -0.15) {
+    strategies.A = { signal: "SHORT", name: "Gap Fade Short", confidence: Math.min(Math.abs(regimeScore) * 60 + 35, 95) };
+  } else {
+    strategies.A = { signal: "FLAT", name: "Gap Fade", confidence: 0 };
+  }
+
+  if (spyChg < -0.5 && regimeScore > 0) {
+    strategies.B = { signal: "LONG", name: "VWAP Reversion Long", confidence: Math.min(Math.abs(spyChg) * 30 + 25, 90) };
+  } else if (spyChg > 0.5 && regimeScore < 0) {
+    strategies.B = { signal: "SHORT", name: "VWAP Reversion Short", confidence: Math.min(Math.abs(spyChg) * 30 + 25, 90) };
+  } else {
+    strategies.B = { signal: "FLAT", name: "VWAP Reversion", confidence: 0 };
+  }
+
+  if (Math.abs(spyChg) < 0.3 && Math.abs(regimeScore) > 0.3 && uvxyChg * regimeScore < 0) {
+    strategies.C = {
+      signal: regimeScore > 0 ? "LONG" : "SHORT",
+      name: `Compression BO ${regimeScore > 0 ? "Long" : "Short"}`,
+      confidence: Math.min(Math.abs(regimeScore) * 50 + 30, 90),
+    };
+  } else {
+    strategies.C = { signal: "FLAT", name: "Compression BO", confidence: 0 };
+  }
+
+  strategies.D = { signal: "FLAT", name: "Volume Climax", confidence: 0 };
+
+  // ── Master signal ──
+  let master = { signal: "FLAT", confidence: 0, strategy: "" };
+  for (const [k, s] of Object.entries(strategies)) {
+    if (s.signal !== "FLAT" && s.confidence > master.confidence) {
+      master = { signal: s.signal, confidence: s.confidence, strategy: s.name };
+    }
+  }
+
+  // ── Signal agreement ──
+  const signals = [zBtcCorr, zYield, -zGold, zCredit, zMeanRev, zSurge, -zEthBtc, zBtcDom, -zBtcMom];
+  const bullCount = signals.filter(s => s > 0).length;
+  const bearCount = signals.filter(s => s < 0).length;
+
+  // ── Crypto breadth ──
+  const cryptos = [btcChg, ethChg, sol.usd_24h_change || 0, xrp.usd_24h_change || 0];
+  const cryptoBreadth = Math.round(cryptos.filter(c => c > 0).length / cryptos.length * 100);
+
+  return {
+    regimeScore: Math.round(regimeScore * 1000) / 1000,
+    regimeLabel: regimeScore > 0.2 ? "BULLISH" : regimeScore < -0.2 ? "BEARISH" : "NEUTRAL",
+    master, strategies, bullCount, bearCount, cryptoBreadth,
+    components: {
+      "BTC/SPY Corr": { val: zBtcCorr, bullish: true },
+      "Yield Mom": { val: zYield, bullish: true },
+      "Gold Fear": { val: zGold, bullish: false },
+      "Credit Sprd": { val: zCredit, bullish: true },
+      "Mean Rev ★": { val: zMeanRev, bullish: true },
+      "ETH/BTC ★": { val: zEthBtc, bullish: false },
+      "BTC Dom ★": { val: zBtcDom, bullish: true },
+      "BTC Mom ★": { val: zBtcMom, bullish: false },
+    },
+  };
+}
+
+// ═══════════════════════════════════════════════════════════
+// Data Fetching
+// ═══════════════════════════════════════════════════════════
+
+async function fetchCrypto() {
+  try {
+    const r = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,ripple&vs_currencies=usd&include_24hr_change=true&include_24hr_vol=true");
+    return await r.json();
+  } catch { return null; }
+}
+
+async function fetchStocksViaAPI() {
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 1000,
+        tools: [{ type: "web_search_20250305", name: "web_search" }],
+        messages: [{
+          role: "user",
+          content: `Get current prices for: SPY, QQQ, IWM, TLT, HYG, GLD, UVXY, XLK, XLF, NVDA, TSLA. Also get the 10-year Treasury yield (TNX).
+
+Return ONLY a JSON object, no other text. Format:
+{"SPY":{"price":XXX,"changePct":X.XX},"QQQ":{"price":XXX,"changePct":X.XX},...,"TNX":{"price":X.XX,"change":X.XX}}
+
+Include changePct (percent change today) for each. For TNX, use "change" for yield change in basis points.`
+        }],
+      }),
+    });
+    const data = await res.json();
+    const text = data.content?.filter(b => b.type === "text").map(b => b.text).join("") || "";
+    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      return JSON.parse(jsonMatch[0]);
+    }
+  } catch (e) { console.error("Stock fetch error:", e); }
+  return null;
+}
+
+// ═══════════════════════════════════════════════════════════
+// Dashboard Component
+// ═══════════════════════════════════════════════════════════
+
+export default function McFlyDashboard() {
+  const [crypto, setCrypto] = useState(null);
+  const [stocks, setStocks] = useState(null);
+  const [signals, setSignals] = useState(null);
+  const [time, setTime] = useState(new Date());
+  const [updates, setUpdates] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [stockLoading, setStockLoading] = useState(false);
+
+  const refresh = useCallback(async () => {
+    const c = await fetchCrypto();
+    if (c) setCrypto(c);
+    setStockLoading(true);
+    const s = await fetchStocksViaAPI();
+    if (s) setStocks(s);
+    setStockLoading(false);
+    if (c || s) {
+      setSignals(computeSignals(s, c));
+      setUpdates(p => p + 1);
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { refresh(); const i = setInterval(refresh, REFRESH_INTERVAL); return () => clearInterval(i); }, [refresh]);
+  useEffect(() => { const i = setInterval(() => setTime(new Date()), 1000); return () => clearInterval(i); }, []);
+
+  if (loading) {
+    return (
+      <div style={{ background: "#0a0a0f", color: "#e8e8f0", height: "100vh", display: "flex", alignItems: "center", justifyContent: "center", flexDirection: "column", gap: 16, fontFamily: "'Courier New', monospace" }}>
+        <div style={{ width: 40, height: 40, border: "3px solid #2a2a3a", borderTopColor: "#18ffff", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
+        <div style={{ fontSize: 13, color: "#8888a0" }}>MCFLY TRADING — Fetching live data...</div>
+        <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+      </div>
+    );
+  }
+
+  const s = signals || {};
+  const ms = s.master || { signal: "FLAT", confidence: 0, strategy: "" };
+  const msColor = ms.signal === "LONG" ? "#00e676" : ms.signal === "SHORT" ? "#ff1744" : "#555568";
+  const msGlow = ms.signal === "LONG" ? "0 0 30px #00e67640" : ms.signal === "SHORT" ? "0 0 30px #ff174440" : "none";
+  const msBg = ms.signal === "LONG" ? "#00e67615" : ms.signal === "SHORT" ? "#ff174415" : "#14141e";
+  const regColor = (s.regimeScore || 0) > 0.2 ? "#00e676" : (s.regimeScore || 0) < -0.2 ? "#ff1744" : "#ffab00";
+  const needlePos = Math.max(0, Math.min(100, ((s.regimeScore || 0) + 1) / 2 * 100));
+
+  const fmt = (v, d = 2) => v != null ? Number(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—";
+  const chgColor = v => (v || 0) >= 0 ? "#00e676" : "#ff1744";
+  const chgSign = v => (v || 0) >= 0 ? "+" : "";
+
+  const btc = crypto?.bitcoin || {};
+  const eth = crypto?.ethereum || {};
+  const sol = crypto?.solana || {};
+  const xrp = crypto?.ripple || {};
+
+  const stratLabels = { A: "Gap Fade", B: "VWAP Rev", C: "Compress", D: "Vol Climax" };
+
+  const agreePct = Math.round(Math.max(s.bullCount || 0, s.bearCount || 0) / 8 * 100);
+  const agreeDir = (s.bullCount || 0) > (s.bearCount || 0) ? "BULL" : (s.bearCount || 0) > (s.bullCount || 0) ? "BEAR" : "MIXED";
+  const agreeColor = agreeDir === "BULL" ? "#00e676" : agreeDir === "BEAR" ? "#ff1744" : "#ffab00";
+
+  const tickerData = [
+    { sym: "BTC", price: btc.usd, chg: btc.usd_24h_change },
+    { sym: "ETH", price: eth.usd, chg: eth.usd_24h_change },
+    { sym: "SOL", price: sol.usd, chg: sol.usd_24h_change },
+    { sym: "XRP", price: xrp.usd, chg: xrp.usd_24h_change },
+    ...["SPY","QQQ","IWM","TLT","GLD","UVXY","XLK","NVDA","TSLA"].map(t => ({
+      sym: t, price: stocks?.[t]?.price, chg: stocks?.[t]?.changePct
+    })),
+  ];
+
+  return (
+    <div style={{ background: "#0a0a0f", color: "#e8e8f0", minHeight: "100vh", fontFamily: "'Courier New', monospace", fontSize: 12 }}>
+      {/* Ticker Strip */}
+      <div style={{ display: "flex", gap: 1, background: "#2a2a3a", overflowX: "auto", whiteSpace: "nowrap" }}>
+        {tickerData.map(t => (
+          <div key={t.sym} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 12px", background: "#111118", minWidth: 120, flexShrink: 0, fontSize: 11 }}>
+            <span style={{ color: "#8888a0", fontWeight: 600 }}>{t.sym}</span>
+            <span style={{ fontWeight: 600 }}>{t.price ? fmt(t.price) : "..."}</span>
+            {t.chg != null && <span style={{ color: chgColor(t.chg), fontSize: 10 }}>{chgSign(t.chg)}{Number(t.chg).toFixed(1)}%</span>}
+          </div>
+        ))}
+      </div>
+
+      {/* Header */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 20px", borderBottom: "1px solid #2a2a3a", background: "#111118" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ width: 32, height: 32, background: "linear-gradient(135deg, #00e676, #18ffff)", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, fontSize: 12, color: "#000" }}>MF</div>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 16, letterSpacing: -0.5 }}>McFly Trading</div>
+            <div style={{ fontSize: 9, color: "#555568", textTransform: "uppercase", letterSpacing: 2 }}>9-Signal Composite · v2.0</div>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 16, fontSize: 11 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div style={{ width: 8, height: 8, borderRadius: "50%", background: "#00e676", animation: "pulse 2s infinite" }} />
+            <span style={{ color: "#00e676" }}>LIVE</span>
+          </div>
+          <span style={{ color: "#18ffff" }}>{time.toLocaleTimeString()}</span>
+          <span style={{ color: "#555568" }}>#{updates}</span>
+          {stockLoading && <span style={{ color: "#ffab00", fontSize: 10 }}>⟳ updating...</span>}
+        </div>
+      </div>
+
+      {/* Main Grid */}
+      <div style={{ display: "grid", gridTemplateColumns: "280px 1fr 240px", gap: 1, background: "#2a2a3a", minHeight: "calc(100vh - 80px)" }}>
+
+        {/* Left Panel */}
+        <div style={{ background: "#0a0a0f", padding: 16 }}>
+          {/* Master Signal */}
+          <div style={{ textAlign: "center", padding: "24px 12px", borderRadius: 10, border: `1px solid ${msColor}`, background: msBg, boxShadow: msGlow, marginBottom: 16 }}>
+            <div style={{ fontSize: 9, textTransform: "uppercase", letterSpacing: 3, color: "#8888a0", marginBottom: 6 }}>Master Signal</div>
+            <div style={{ fontSize: 40, fontWeight: 900, color: msColor, letterSpacing: -2, lineHeight: 1 }}>
+              {ms.signal === "FLAT" ? "— FLAT —" : ms.signal}
+            </div>
+            <div style={{ fontSize: 11, color: "#8888a0", marginTop: 6 }}>{ms.strategy || "No active setup"}</div>
+            {ms.confidence > 0 && (
+              <>
+                <div style={{ fontSize: 12, marginTop: 10 }}>Confidence: {Math.round(ms.confidence)}%</div>
+                <div style={{ height: 4, background: "#1a1a24", borderRadius: 2, marginTop: 4, overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: `${ms.confidence}%`, background: msColor, borderRadius: 2, transition: "width 0.5s" }} />
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Regime Gauge */}
+          <div style={{ marginBottom: 16 }}>
+            <div style={{ fontSize: 9, textTransform: "uppercase", letterSpacing: 2, color: "#555568", marginBottom: 8, paddingBottom: 6, borderBottom: "1px solid #2a2a3a" }}>Regime Score</div>
+            <div style={{ position: "relative", height: 36, marginBottom: 4 }}>
+              <div style={{ position: "absolute", top: 12, left: 0, right: 0, height: 10, background: "linear-gradient(90deg, #ff1744, #ffab00, #00e676)", borderRadius: 5, opacity: 0.3 }} />
+              <div style={{ position: "absolute", top: 8, left: `calc(${needlePos}% - 1.5px)`, width: 3, height: 20, background: "#fff", borderRadius: 2, transition: "left 0.5s", boxShadow: "0 0 8px rgba(255,255,255,0.5)" }} />
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 8, color: "#555568" }}>
+              <span>BEAR</span><span>NEUTRAL</span><span>BULL</span>
+            </div>
+            <div style={{ textAlign: "center", fontSize: 20, fontWeight: 700, color: regColor, marginTop: 4 }}>{s.regimeScore || "0.000"}</div>
+            <div style={{ textAlign: "center", fontSize: 10, color: "#555568" }}>{s.regimeLabel || "NEUTRAL"}</div>
+          </div>
+
+          {/* Signal Agreement */}
+          <div style={{ textAlign: "center", padding: 8, background: "#14141e", border: "1px solid #2a2a3a", borderRadius: 8, marginBottom: 16 }}>
+            <div style={{ fontSize: 8, textTransform: "uppercase", letterSpacing: 2, color: "#555568", marginBottom: 4 }}>Signal Agreement</div>
+            <div style={{ fontSize: 18, fontWeight: 700, color: agreeColor }}>{agreePct}% {agreeDir}</div>
+            <div style={{ fontSize: 9, color: "#555568" }}>{s.bullCount || 0}↑ / {s.bearCount || 0}↓ / {8 - (s.bullCount || 0) - (s.bearCount || 0)}○</div>
+          </div>
+
+          {/* Strategy Cards */}
+          <div style={{ fontSize: 9, textTransform: "uppercase", letterSpacing: 2, color: "#555568", marginBottom: 8, paddingBottom: 6, borderBottom: "1px solid #2a2a3a" }}>Strategies</div>
+          {Object.entries(s.strategies || {}).map(([k, st]) => {
+            const active = st.signal !== "FLAT";
+            const cardBorder = st.signal === "LONG" ? "#00e676" : st.signal === "SHORT" ? "#ff1744" : "#2a2a3a";
+            const cardBg = st.signal === "LONG" ? "#00e67610" : st.signal === "SHORT" ? "#ff174410" : "#14141e";
+            return (
+              <div key={k} style={{ padding: "8px 10px", borderRadius: 6, marginBottom: 6, border: `1px solid ${cardBorder}`, background: cardBg, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ fontSize: 11 }}><span style={{ fontWeight: 700, color: "#555568", marginRight: 6 }}>{k}</span>{stratLabels[k]}</div>
+                <div style={{ fontSize: 11, fontWeight: 700, color: st.signal === "LONG" ? "#00e676" : st.signal === "SHORT" ? "#ff1744" : "#555568" }}>
+                  {st.signal}{st.confidence > 0 ? ` ${Math.round(st.confidence)}%` : ""}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Center Panel */}
+        <div style={{ background: "#0a0a0f", padding: 16 }}>
+          {/* SPY Hero */}
+          <div style={{ display: "flex", alignItems: "baseline", gap: 12, marginBottom: 2 }}>
+            <span style={{ fontSize: 36, fontWeight: 700 }}>{stocks?.SPY?.price ? fmt(stocks.SPY.price) : "..."}</span>
+            <span style={{ fontSize: 14, fontWeight: 600, color: chgColor(stocks?.SPY?.changePct) }}>
+              {stocks?.SPY?.changePct != null ? `${chgSign(stocks.SPY.changePct)}${Number(stocks.SPY.changePct).toFixed(2)}%` : ""}
+            </span>
+          </div>
+          <div style={{ fontSize: 10, color: "#555568", marginBottom: 16 }}>SPY — ES/MES Proxy</div>
+
+          {/* Crypto Section */}
+          <div style={{ fontSize: 9, textTransform: "uppercase", letterSpacing: 2, color: "#555568", marginBottom: 8, paddingBottom: 6, borderBottom: "1px solid #2a2a3a" }}>Crypto — Overnight Lead Signals</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6, marginBottom: 16 }}>
+            {[
+              { sym: "BTC", data: btc },
+              { sym: "ETH", data: eth },
+              { sym: "SOL", data: sol },
+              { sym: "XRP", data: xrp },
+            ].map(c => (
+              <div key={c.sym} style={{ background: "#14141e", border: "1px solid #2a2a3a", borderRadius: 8, padding: 10, textAlign: "center" }}>
+                <div style={{ fontSize: 9, color: "#555568", marginBottom: 4 }}>{c.sym}</div>
+                <div style={{ fontSize: 15, fontWeight: 600 }}>${c.data.usd ? fmt(c.data.usd) : "..."}</div>
+                <div style={{ fontSize: 11, fontWeight: 600, color: chgColor(c.data.usd_24h_change), marginTop: 2 }}>
+                  {c.data.usd_24h_change != null ? `${chgSign(c.data.usd_24h_change)}${Number(c.data.usd_24h_change).toFixed(1)}%` : ""}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Crypto Breadth */}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 16 }}>
+            <span style={{ fontSize: 10, color: "#555568", width: 90 }}>Crypto Breadth:</span>
+            <div style={{ flex: 1, display: "flex", height: 16, borderRadius: 3, overflow: "hidden" }}>
+              <div style={{ width: `${s.cryptoBreadth || 50}%`, background: "#00e676", transition: "width 0.5s" }} />
+              <div style={{ flex: 1, background: "#ff1744" }} />
+            </div>
+            <span style={{ fontSize: 11, fontWeight: 600, color: (s.cryptoBreadth || 50) > 50 ? "#00e676" : "#ff1744", width: 40, textAlign: "right" }}>{s.cryptoBreadth || 50}%</span>
+          </div>
+
+          {/* Cross-Asset Monitor */}
+          <div style={{ fontSize: 9, textTransform: "uppercase", letterSpacing: 2, color: "#555568", marginBottom: 8, paddingBottom: 6, borderBottom: "1px solid #2a2a3a" }}>Cross-Asset Monitor</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6, marginBottom: 16 }}>
+            {["SPY","QQQ","IWM","TLT","HYG","GLD","UVXY","XLK","XLF","NVDA","TSLA"].map(sym => {
+              const d = stocks?.[sym] || {};
+              return (
+                <div key={sym} style={{ display: "flex", justifyContent: "space-between", padding: "5px 8px", background: "#14141e", borderRadius: 4, border: "1px solid #1a1a24" }}>
+                  <span style={{ color: "#8888a0", fontSize: 10 }}>{sym}</span>
+                  <span style={{ fontSize: 10, fontWeight: 600, color: chgColor(d.changePct) }}>
+                    {d.changePct != null ? `${chgSign(d.changePct)}${Number(d.changePct).toFixed(1)}%` : "..."}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* TNX */}
+          <div style={{ background: "#14141e", border: "1px solid #2a2a3a", borderRadius: 8, padding: 10, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 10, color: "#555568" }}>10Y Treasury Yield (TNX)</span>
+            <span style={{ fontSize: 14, fontWeight: 700, color: "#18ffff" }}>
+              {stocks?.TNX?.price ? `${Number(stocks.TNX.price).toFixed(2)}%` : "..."}
+            </span>
+          </div>
+        </div>
+
+        {/* Right Panel */}
+        <div style={{ background: "#0a0a0f", padding: 14 }}>
+          <div style={{ fontSize: 9, textTransform: "uppercase", letterSpacing: 2, color: "#555568", marginBottom: 8, paddingBottom: 6, borderBottom: "1px solid #2a2a3a" }}>Regime Components (9)</div>
+          {Object.entries(s.components || {}).map(([name, c]) => {
+            const isBull = c.bullish ? c.val > 0 : c.val < 0;
+            const barColor = isBull ? "#00e676" : c.val === 0 ? "#555568" : "#ff1744";
+            const barW = Math.min(Math.abs(c.val) * 100, 100);
+            return (
+              <div key={name} style={{ padding: "6px 8px", background: "#14141e", border: "1px solid #2a2a3a", borderRadius: 6, marginBottom: 4 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
+                  <span style={{ fontSize: 9, color: "#8888a0", textTransform: "uppercase", letterSpacing: 0.5 }}>{name}</span>
+                  <span style={{ fontSize: 10, fontWeight: 600, color: barColor }}>{c.val > 0 ? "+" : ""}{c.val.toFixed(2)}</span>
+                </div>
+                <div style={{ height: 3, background: "#1a1a24", borderRadius: 2, overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: `${barW}%`, background: barColor, borderRadius: 2, transition: "width 0.5s" }} />
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Position Sizing */}
+          <div style={{ fontSize: 9, textTransform: "uppercase", letterSpacing: 2, color: "#555568", marginTop: 14, marginBottom: 8, paddingBottom: 6, borderBottom: "1px solid #2a2a3a" }}>Position Sizing</div>
+          <div style={{ background: "#14141e", border: "1px solid #2a2a3a", borderRadius: 8, padding: 10, fontSize: 11 }}>
+            {[
+              ["Stop", "3-5 ES pts", "#ff1744"],
+              ["Target", "5-8 ES pts", "#00e676"],
+              ["R:R", "1.5:1 min", "#18ffff"],
+              ["Max", "2 trades/day", "#ffab00"],
+              ["Contracts", "1-2 MES (eval)", "#8888a0"],
+            ].map(([k, v, c]) => (
+              <div key={k} style={{ display: "flex", justifyContent: "space-between", padding: "3px 0", borderBottom: "1px solid #1a1a24" }}>
+                <span style={{ color: "#8888a0" }}>{k}</span>
+                <span style={{ fontWeight: 600, color: c }}>{v}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Footer */}
+      <div style={{ display: "flex", justifyContent: "space-between", padding: "6px 20px", background: "#111118", borderTop: "1px solid #2a2a3a", fontSize: 10, color: "#555568" }}>
+        <span>McFly v2.0 — 9-Signal Composite</span>
+        <span>Data: CoinGecko (crypto) + Anthropic API (stocks)</span>
+        <span>Refreshes every 30s</span>
+      </div>
+
+      <style>{`@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }`}</style>
+    </div>
+  );
+}
